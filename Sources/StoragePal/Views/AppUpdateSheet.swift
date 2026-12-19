@@ -149,7 +149,7 @@ struct AppUpdateSheet: View {
 
                 Button("Download & Install Update") {
                     Task {
-                        try? await updateService.downloadAndInstallUpdate(release: release)
+                        await updateService.downloadAndInstallUpdate(release: release)
                     }
                 }
                 .buttonStyle(PalButtonStyle(prominent: true))
@@ -223,16 +223,23 @@ struct AppUpdateSheet: View {
                 .font(.system(size: 42))
                 .foregroundStyle(.orange)
 
-            Text("Update Check Failed")
+            Text("Update Not Installed")
                 .font(.system(size: 15, weight: .bold))
 
             Text(error)
                 .font(.system(size: 12))
                 .foregroundStyle(Color.palMuted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
 
             Spacer()
 
             HStack {
+                Button("Open Release Page") {
+                    updateService.openReleasePage()
+                }
+                .buttonStyle(PalButtonStyle())
+
                 Spacer()
                 Button("Try Again") {
                     Task {

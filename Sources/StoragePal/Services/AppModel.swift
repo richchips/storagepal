@@ -1394,7 +1394,7 @@ final class AppModel: ObservableObject {
     }
 
     func performInlineQuickClean(items: [QuickCleanItem]? = nil) async {
-        let itemsToClean = items ?? (quickCleanScanResult?.items ?? [])
+        let itemsToClean = items ?? (quickCleanScanResult?.items.filter { $0.isSafeByDefault } ?? [])
         guard !itemsToClean.isEmpty else { return }
         isInlineQuickCleaning = true
         let summary = await executeQuickClean(selectedItems: itemsToClean)

@@ -47,8 +47,13 @@ swift build
 # Verify behavior and safety boundaries
 swift test
 
-# Package, codesign, and archive distribution build
+# Package a local test build (ad-hoc signed: not for distribution)
+./scripts/package-app.sh
+
+# Package a distributable build (Developer ID signed, hardened runtime, notarized)
+DEVELOPER_ID_APPLICATION="Developer ID Application: Your Name (TEAMID1234)" \
+NOTARY_PROFILE=storagepal-notary \
 ./scripts/package-app.sh
 ```
 
-*Output Artifact*: `dist/Storage Pal.zip`
+*Output Artifacts*: `dist/Storage Pal.zip` and `dist/Storage Pal.zip.sha256`. Upload both to the GitHub release; the in-app updater verifies the checksum and the Developer ID signature before installing.

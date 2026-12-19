@@ -607,7 +607,9 @@ private struct RecommendationRow: View {
 private struct TodayQuickScanSection: View {
     @EnvironmentObject private var model: AppModel
     @State private var expandedCategoryIDs: Set<String> = []
-    @State private var deselectedItemIDs: Set<String> = []
+    /// Items whose selection differs from their default. Safe-by-default items start
+    /// selected; anything needing review (e.g. orphaned leftovers) starts unselected.
+    @State private var toggledItemIDs: Set<String> = []
 
     private var scanResult: QuickCleanScanResult? {
         model.quickCleanScanResult
@@ -618,7 +620,19 @@ private struct TodayQuickScanSection: View {
     }
 
     private var selectedItems: [QuickCleanItem] {
-        allItems.filter { !deselectedItemIDs.contains($0.id) }
+        allItems.filter { isItemSelected($0) }
+    }
+
+    private func isItemSelected(_ item: QuickCleanItem) -> Bool {
+        item.isSafeByDefault != toggledItemIDs.contains(item.id)
+    }
+
+    private func setItem(_ item: QuickCleanItem, selected: Bool) {
+        if selected == item.isSafeByDefault {
+            toggledItemIDs.remove(item.id)
+        } else {
+            toggledItemIDs.insert(item.id)
+        }
     }
 
     private var selectedBytes: Int64 {
@@ -845,7 +859,7 @@ private struct TodayQuickScanSection: View {
                                 .padding(.vertical, 2)
                                 .background(Color.palMint.opacity(0.12), in: Capsule())
                         }
-                        Text("\(selectedItems.count) disposable files and folders selected. 100% safe to remove.")
+                        Text("\(selectedItems.count) items selected. Everything moves to Trash, so you can put it back.")
                             .font(.system(size: 12))
                             .foregroundStyle(Color.palMuted)
                     }
@@ -909,7 +923,7 @@ private struct TodayQuickScanSection: View {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.palMint)
-                    Text("Zero-Risk Guarantee: Documents, photos, git repositories, cookies, and saved passwords are never touched.")
+                    Text("Review-first: items go to Trash, never straight to deletion. Leftovers we're unsure about start unticked.")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.palMuted)
                 }
@@ -920,7 +934,7 @@ private struct TodayQuickScanSection: View {
 
     private func categoryRow(group: QuickCleanCategoryGroup) -> some View {
         let isExpanded = expandedCategoryIDs.contains(group.id)
-        let groupSelectedItems = group.items.filter { !deselectedItemIDs.contains($0.id) }
+        let groupSelectedItems = group.items.filter { isItemSelected($0) }
         let isFullySelected = groupSelectedItems.count == group.items.count
         let isPartiallySelected = !groupSelectedItems.isEmpty && !isFullySelected
 
@@ -930,11 +944,11 @@ private struct TodayQuickScanSection: View {
                 Button {
                     if isFullySelected {
                         for item in group.items {
-                            deselectedItemIDs.insert(item.id)
+                            setItem(item, selected: false)
                         }
                     } else {
                         for item in group.items {
-                            deselectedItemIDs.remove(item.id)
+                            setItem(item, selected: true)
                         }
                     }
                 } label: {
@@ -999,14 +1013,10 @@ private struct TodayQuickScanSection: View {
             if isExpanded {
                 VStack(spacing: 6) {
                     ForEach(group.items) { item in
-                        let isSelected = !deselectedItemIDs.contains(item.id)
+                        let isSelected = isItemSelected(item)
                         HStack(spacing: 10) {
                             Button {
-                                if isSelected {
-                                    deselectedItemIDs.insert(item.id)
-                                } else {
-                                    deselectedItemIDs.remove(item.id)
-                                }
+                                setItem(item, selected: !isSelected)
                             } label: {
                                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                     .font(.system(size: 14))

@@ -37,8 +37,10 @@ final class PalVaultService: ObservableObject {
         vaultDirectory.appendingPathComponent("manifest.json")
     }
 
-    private let keychainService = "com.storagepal.mac.vault.key"
-    private let keychainAccount = "StoragePalVaultMasterKey"
+    private let keyStore = KeychainKeyStore(
+        service: "com.storagepal.mac.vault.key",
+        account: "StoragePalVaultMasterKey"
+    )
 
     init() {
         setupSleepObserver()
@@ -57,8 +59,10 @@ final class PalVaultService: ObservableObject {
 
         let canAuth = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
         guard canAuth else {
-            // Fallback: derive or fetch key directly if local auth policy unavailable
-            return unlockWithKey()
+            // Never unlock without the owner proving who they are.
+            lockState = .locked
+            statusMessage = "Vault needs your Mac's login password or Touch ID to unlock. Set one in System Settings, then try again."
+            return false
         }
 
         do {
@@ -184,52 +188,31 @@ final class PalVaultService: ObservableObject {
     // MARK: - Key Management (Keychain)
 
     private func unlockWithKey() -> Bool {
-        if let key = getOrCreateMasterKey() {
+        switch keyStore.loadOrCreateKey(hasExistingCiphertext: hasEncryptedFiles) {
+        case .success(let key):
             self.encryptionKey = key
             self.lockState = .unlocked
             self.loadManifest()
             return true
-        } else {
+        case .failure(let error):
+            // Stay locked rather than continue with a key that can't open existing files.
+            self.encryptionKey = nil
             self.lockState = .locked
-            self.statusMessage = "Could not access or generate encryption key."
+            self.statusMessage = error.localizedDescription
+            AppErrorLogService.shared.log(
+                category: "PalVault",
+                message: "Vault key unavailable; vault left locked",
+                details: error.localizedDescription
+            )
             return false
         }
     }
 
-    private func getOrCreateMasterKey() -> SymmetricKey? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-
-        if status == errSecSuccess, let keyData = item as? Data {
-            return SymmetricKey(data: keyData)
-        }
-
-        // Generate new key
-        let newKey = SymmetricKey(size: .bits256)
-        let newKeyData = newKey.withUnsafeBytes { Data($0) }
-
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecValueData as String: newKeyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return newKey
-        }
-
-        return newKey // Fallback to in-memory key for current session
+    /// True if anything has ever been encrypted with the current vault key.
+    private var hasEncryptedFiles: Bool {
+        if !entries.isEmpty { return true }
+        let files = (try? fm.contentsOfDirectory(at: filesDirectory, includingPropertiesForKeys: nil)) ?? []
+        return files.contains { $0.pathExtension == "enc" }
     }
 
     // MARK: - Manifest & Sleep Observer

@@ -52,12 +52,12 @@ struct QuickCleanSheet: View {
                 await model.runQuickScan()
             }
             if let result = model.quickCleanScanResult {
-                selectedItemIDs = Set(result.items.map { $0.id })
+                selectedItemIDs = Set(result.items.filter { $0.isSafeByDefault }.map { $0.id })
             }
         }
         .onChange(of: model.quickCleanScanResult?.createdAt) {
             if let result = model.quickCleanScanResult {
-                selectedItemIDs = Set(result.items.map { $0.id })
+                selectedItemIDs = Set(result.items.filter { $0.isSafeByDefault }.map { $0.id })
             }
         }
     }
@@ -186,9 +186,9 @@ struct QuickCleanSheet: View {
                     .foregroundStyle(Color.palMint)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Zero-Risk Review Guarantee")
+                    Text("Review-First Guarantee")
                         .font(.system(size: 12, weight: .bold))
-                    Text("Personal documents, photos, saved passwords, active logins, and git source repositories are never touched. Items move to Trash where they can be recovered.")
+                    Text("Everything moves to Trash, never straight to deletion, so you can put it back. Leftovers and build folders we're less sure about start unticked for you to review.")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.palMuted)
                 }

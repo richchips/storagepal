@@ -124,12 +124,13 @@ final class FileTrashService {
             )
         }
 
-        // Tier 2: Unlock file / clear immutable flags & add user write permissions, then retry
-        unlockAndMakeWritable(at: url)
+        // Tier 2: Clear the "locked" flag / add owner write permission on the item itself, then retry
+        let originalAttributes = unlockForTrashing(at: url)
         do {
             try fm.trashItem(at: url, resultingItemURL: nil)
             return .success(method: .unlockedAndTrashed)
         } catch {
+            restoreAttributes(originalAttributes, at: url)
             // Proceed to Tier 3
         }
 
@@ -197,7 +198,7 @@ final class FileTrashService {
                 continue
             } catch {
                 // Try Tier 2: Unlock and retry
-                unlockAndMakeWritable(at: item.url)
+                let originalAttributes = unlockForTrashing(at: item.url)
                 do {
                     try fm.trashItem(at: item.url, resultingItemURL: nil)
                     totalReclaimed += item.bytes
@@ -213,6 +214,7 @@ final class FileTrashService {
                     )
                     continue
                 } catch {
+                    restoreAttributes(originalAttributes, at: item.url)
                     // Queue for single batch privileged admin execution
                     pendingPrivilegedItems.append(item)
                 }
@@ -255,20 +257,48 @@ final class FileTrashService {
 
     // MARK: - Private Helpers
 
-    private func unlockAndMakeWritable(at url: URL) {
+    /// Clears the user "locked" flag and adds owner write permission on the item itself so it
+    /// can be renamed into the Trash. It never recurses and never widens group or other
+    /// permissions, so a failed attempt cannot leave private files readable by others.
+    /// Returns the original attributes so they can be put back if trashing still fails.
+    private func unlockForTrashing(at url: URL) -> [FileAttributeKey: Any]? {
         let path = url.path
-        try? fm.setAttributes([.immutable: false], ofItemAtPath: path)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for case let childURL as URL in enumerator {
-                    try? fm.setAttributes([.immutable: false], ofItemAtPath: childURL.path)
-                    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: childURL.path)
-                }
-            }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let owner = attrs[.ownerAccountID] as? NSNumber,
+              owner.uint32Value == getuid() else {
+            // Items owned by someone else need a deliberate administrator action instead.
+            return nil
         }
+
+        var original: [FileAttributeKey: Any] = [:]
+        if let immutable = attrs[.immutable] as? Bool, immutable {
+            original[.immutable] = true
+            try? fm.setAttributes([.immutable: false], ofItemAtPath: path)
+        }
+        if let perms = attrs[.posixPermissions] as? NSNumber, perms.intValue & 0o200 == 0 {
+            original[.posixPermissions] = perms
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: perms.intValue | 0o200)], ofItemAtPath: path)
+        }
+        return original.isEmpty ? nil : original
+    }
+
+    private func restoreAttributes(_ original: [FileAttributeKey: Any]?, at url: URL) {
+        guard let original, fm.fileExists(atPath: url.path) else { return }
+        try? fm.setAttributes(original, ofItemAtPath: url.path)
+    }
+
+    /// Picks a name that does not collide with anything already in the Trash
+    /// ("Report.pdf" → "Report 2.pdf"), so an admin move can never overwrite a trashed item.
+    nonisolated static func uniqueTrashName(for name: String, isTaken: (String) -> Bool) -> String {
+        if !isTaken(name) { return name }
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        for index in 2...9_999 {
+            let candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            if !isTaken(candidate) { return candidate }
+        }
+        let fallback = "\(base) \(UUID().uuidString)"
+        return ext.isEmpty ? fallback : "\(fallback).\(ext)"
     }
 
     private func trashWithFinder(url: URL) -> TrashOperationResult {
@@ -320,14 +350,31 @@ final class FileTrashService {
         let homeTrash = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
         let escapedTrash = homeTrash.replacingOccurrences(of: "'", with: "'\\''")
 
-        // Build a single composite shell script that moves all items in one command
-        var moveCommands: [String] = ["mkdir -p '\(escapedTrash)'"]
-        for item in items {
-            let escapedSource = item.url.path.replacingOccurrences(of: "'", with: "'\\''")
-            moveCommands.append("mv -f '\(escapedSource)' '\(escapedTrash)/' 2>/dev/null || true")
+        func shellQuoted(_ path: String) -> String {
+            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
 
-        let fullShellScript = moveCommands.joined(separator: " && ")
+        // Build a single composite shell script that moves all items in one command.
+        // Each item gets its own collision-free destination and `mv -n` never overwrites,
+        // so nothing already in the Trash can be replaced. Moved items are handed back to
+        // the current user so the Trash can be emptied normally later.
+        let uid = getuid()
+        let gid = getgid()
+        var claimedNames = Set<String>()
+        var moveCommands: [String] = ["/bin/mkdir -p '\(escapedTrash)'"]
+        for item in items {
+            let destinationName = Self.uniqueTrashName(for: item.url.lastPathComponent) { candidate in
+                claimedNames.contains(candidate) || fm.fileExists(atPath: (homeTrash as NSString).appendingPathComponent(candidate))
+            }
+            claimedNames.insert(destinationName)
+            let destination = (homeTrash as NSString).appendingPathComponent(destinationName)
+            moveCommands.append(
+                "{ /bin/mv -n \(shellQuoted(item.url.path)) \(shellQuoted(destination)) && /usr/sbin/chown -R \(uid):\(gid) \(shellQuoted(destination)); } 2>/dev/null"
+            )
+        }
+        moveCommands.append("true")
+
+        let fullShellScript = moveCommands.joined(separator: "; ")
         let escapedShellScript = fullShellScript
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")

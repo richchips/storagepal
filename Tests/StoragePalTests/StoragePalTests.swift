@@ -1,3 +1,5 @@
+import CryptoKit
+import Security
 import XCTest
 @testable import StoragePal
 
@@ -348,6 +350,35 @@ final class StoragePalTests: XCTestCase {
         try? FileManager.default.removeItem(at: testDir)
     }
 
+    func testAdminTrashNamesNeverOverwriteExistingTrashItems() {
+        let taken: Set<String> = ["Report.pdf", "Report 2.pdf", "Leftovers", "Old.app"]
+        XCTAssertEqual(FileTrashService.uniqueTrashName(for: "Report.pdf") { taken.contains($0) }, "Report 3.pdf")
+        XCTAssertEqual(FileTrashService.uniqueTrashName(for: "Leftovers") { taken.contains($0) }, "Leftovers 2")
+        XCTAssertEqual(FileTrashService.uniqueTrashName(for: "Old.app") { taken.contains($0) }, "Old 2.app")
+        XCTAssertEqual(FileTrashService.uniqueTrashName(for: "Fresh.txt") { taken.contains($0) }, "Fresh.txt")
+    }
+
+    @MainActor
+    func testTrashingNeverWidensPermissions() throws {
+        let fm = FileManager.default
+        let testDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let privateFile = testDir.appendingPathComponent("private.key")
+        try fm.createDirectory(at: testDir, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: privateFile)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: privateFile.path)
+        defer { try? fm.removeItem(at: testDir) }
+
+        // Lock the parent so trashing fails without admin rights, then confirm nothing was widened.
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: testDir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: testDir.path) }
+        _ = FileTrashService.shared.trashBatch(
+            items: [(url: privateFile, name: "private.key", bytes: 6, category: "Test")],
+            allowAdminElevation: false
+        )
+        let perms = try fm.attributesOfItem(atPath: privateFile.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(perms?.intValue, 0o600, "A failed trash attempt must not change a file's permissions.")
+    }
+
     @MainActor
     func testBatchTrashSummaryClassification() {
         let missingURL = URL(fileURLWithPath: "/tmp/non_existent_\(UUID().uuidString)")
@@ -367,6 +398,53 @@ final class StoragePalTests: XCTestCase {
         let service = OrphanedResidueService()
         let residues = await service.scanOrphanedResidues()
         XCTAssertGreaterThanOrEqual(residues.count, 0)
+        for residue in residues {
+            XCTAssertFalse(residue.url.lastPathComponent == "MobileSync", "iPhone backups must never be reported as leftovers.")
+        }
+    }
+
+    private var sampleInstalledApps: OrphanedResidueService.InstalledApps {
+        var apps = OrphanedResidueService.InstalledApps()
+        apps.names = ["notes", "voice memos", "podcasts", "microsoft word", "microsoft outlook", "visual studio code",
+                      "slack", "1password", "docker", "adobe photoshop 2025", "steam", "setapp", "spotify"]
+        apps.bundleIDs = ["com.apple.notes", "com.apple.voicememos", "com.microsoft.word", "com.microsoft.outlook",
+                          "com.microsoft.vscode", "com.tinyspeck.slackmacgap", "com.1password.1password",
+                          "com.docker.docker", "com.adobe.photoshop", "com.valvesoftware.steam",
+                          "com.setapp.desktopclient", "com.spotify.client"]
+        return apps
+    }
+
+    func testOrphanMatcherNeverFlagsProtectedOrInUseFolders() {
+        let apps = sampleInstalledApps
+        let mustKeep = [
+            "MobileSync",                              // iPhone backups
+            "FileProvider", "CallHistoryTransactions", "DiskImages", "iCloud", "SyncServices", "Animoji",
+            "icdd", "routined",                        // macOS daemon state
+            "UBF8T346G9.Office", "UBF8T346G9.ms",       // Microsoft Office shared data (Outlook mail)
+            "group.com.apple.notes", "group.com.apple.photolibraryd.private", "243LU875E5.groups.com.apple.podcasts",
+            "Adobe", "Setapp", "Steam", "Code", "Slack",
+            "2BUA8C4S2C.com.1password", "group.com.docker", "com.spotify.client.plist", "com.adobe.illustrator"
+        ]
+        for folder in mustKeep {
+            XCTAssertFalse(OrphanedResidueService.isProbablyOrphaned(folderName: folder, installed: apps),
+                           "\(folder) must not be reported as an orphaned leftover.")
+        }
+    }
+
+    func testOrphanMatcherStillFindsRealLeftovers() {
+        let apps = sampleInstalledApps
+        for folder in ["com.evernote.Evernote", "Evernote", "com.skype.skype.savedState", "Sketch", "EXAMPLE123.com.oldvendor.app"] {
+            XCTAssertTrue(OrphanedResidueService.isProbablyOrphaned(folderName: folder, installed: apps),
+                          "\(folder) should be reported as a leftover from an uninstalled app.")
+        }
+    }
+
+    func testQuickCleanNeverOffersTrashOrPreselectsLeftovers() async {
+        let result = await QuickCleanService().scanQuickCleanTargets()
+        XCTAssertFalse(result.items.contains { $0.category == .userTrash }, "Quick Clean must never offer to empty the Trash.")
+        for item in result.items where item.category == .orphanedResidue || item.category == .staleProjectArtifacts {
+            XCTAssertFalse(item.isSafeByDefault, "\(item.name) needs review and must start unticked.")
+        }
     }
 
     @MainActor
@@ -516,6 +594,75 @@ final class StoragePalTests: XCTestCase {
         let box = ManualRedactionBox(id: UUID(), rectNormalized: [0.1, 0.2, 0.3, 0.4], pageIndex: 1)
         XCTAssertEqual(box.rectNormalized.count, 4)
         XCTAssertEqual(box.pageIndex, 1)
+    }
+
+    func testUpdaterOnlyAcceptsGitHubHostedArchives() {
+        let assets: [(name: String, url: String)] = [
+            (name: "notes.txt", url: "https://github.com/richchips/storagepal/releases/download/v1/notes.txt"),
+            (name: "Storage Pal.zip", url: "https://github.com/richchips/storagepal/releases/download/v1/Storage.Pal.zip"),
+            (name: "Storage Pal.zip.sha256", url: "https://github.com/richchips/storagepal/releases/download/v1/Storage.Pal.zip.sha256")
+        ]
+        let selection = AppUpdateService.selectReleaseAssets(assets)
+        XCTAssertEqual(selection.archive?.lastPathComponent, "Storage.Pal.zip")
+        XCTAssertEqual(selection.checksum?.lastPathComponent, "Storage.Pal.zip.sha256")
+
+        XCTAssertNil(AppUpdateService.trustedDownloadURL("http://github.com/x.zip"), "Plain HTTP must be refused.")
+        XCTAssertNil(AppUpdateService.trustedDownloadURL("https://evil.example.com/Storage Pal.zip"))
+        XCTAssertNil(AppUpdateService.trustedDownloadURL("https://github.com.evil.example/x.zip"))
+        XCTAssertNotNil(AppUpdateService.trustedDownloadURL("https://objects.githubusercontent.com/x.zip"))
+
+        let noArchive = AppUpdateService.selectReleaseAssets([(name: "Source code.tar.gz", url: "https://github.com/a.tar.gz")])
+        XCTAssertNil(noArchive.archive)
+    }
+
+    func testUpdaterChecksumParsingAndHashing() throws {
+        let hash = String(repeating: "ab", count: 32)
+        XCTAssertEqual(AppUpdateService.parseSHA256(from: "\(hash)  Storage Pal.zip\n"), hash)
+        XCTAssertEqual(AppUpdateService.parseSHA256(from: hash.uppercased()), hash)
+        XCTAssertNil(AppUpdateService.parseSHA256(from: "not-a-hash"))
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("abc".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertEqual(try AppUpdateService.sha256Hex(ofFileAt: file),
+                       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+
+    func testUpdaterRefusesUnsignedBuildsAndForeignTeams() {
+        XCTAssertTrue(AppUpdateService.isValidTeamID("ABCDE12345"))
+        XCTAssertFalse(AppUpdateService.isValidTeamID("abcde12345"))
+        XCTAssertFalse(AppUpdateService.isValidTeamID("ABC\" or 1"))
+        // A plain folder is not signed by anyone, so it can never pass verification.
+        let folder = FileManager.default.temporaryDirectory
+        XCTAssertNil(AppUpdateService.teamIdentifier(ofBundleAt: folder))
+        XCTAssertThrowsError(try AppUpdateService.verifyStagedApp(
+            at: folder, expectedTeamID: "ABCDE12345", expectedBundleID: "com.storagepal.mac", installedVersion: "0.1.0"))
+    }
+
+    func testKeychainPolicyNeverReplacesAKeyThatEncryptedData() {
+        // The only time a new key may be made: none has ever existed and nothing is encrypted.
+        XCTAssertTrue(KeychainKeyStore.mayCreateKey(after: .notFound, hasExistingCiphertext: false))
+        // Existing encrypted files mean the old key must be found, never replaced.
+        XCTAssertFalse(KeychainKeyStore.mayCreateKey(after: .notFound, hasExistingCiphertext: true))
+        // Prompts denied, locked keychains and damaged items never justify a new key.
+        XCTAssertFalse(KeychainKeyStore.mayCreateKey(after: .accessDenied(errSecAuthFailed), hasExistingCiphertext: false))
+        XCTAssertFalse(KeychainKeyStore.mayCreateKey(after: .accessDenied(errSecInteractionNotAllowed), hasExistingCiphertext: false))
+        XCTAssertFalse(KeychainKeyStore.mayCreateKey(after: .corrupted, hasExistingCiphertext: false))
+    }
+
+    func testKeychainKeyRoundTripDoesNotRegenerate() throws {
+        let store = KeychainKeyStore(service: "com.storagepal.mac.tests.\(UUID().uuidString)", account: "TestKey")
+        defer {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                           kSecAttrService as String: store.service] as CFDictionary)
+        }
+        guard case .success(let first) = store.loadOrCreateKey(hasExistingCiphertext: false) else {
+            throw XCTSkip("Keychain unavailable in this test environment.")
+        }
+        guard case .success(let second) = store.loadOrCreateKey(hasExistingCiphertext: true) else {
+            return XCTFail("A saved key must load again instead of being replaced.")
+        }
+        XCTAssertEqual(first.withUnsafeBytes { Data($0) }, second.withUnsafeBytes { Data($0) })
     }
 
     func testSemanticVersionComparison() {

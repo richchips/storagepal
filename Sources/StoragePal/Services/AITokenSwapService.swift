@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PDFKit
 
@@ -9,6 +10,16 @@ final class AITokenSwapService: ObservableObject {
 
     private let fm = FileManager.default
     private let home = FileManager.default.homeDirectoryForCurrentUser
+
+    /// Sessions map stand-in tokens back to real names and identifiers, so they are only
+    /// ever written to disk encrypted (AES-GCM-256, key kept in the login Keychain).
+    private let keyStore = KeychainKeyStore(
+        service: "com.storagepal.mac.tokensessions.key",
+        account: "StoragePalTokenSessionKey"
+    )
+    private var sessionKey: SymmetricKey?
+    private static let encryptedExtension = "session"
+    private static let legacyPlaintextExtension = "json"
 
     private var sessionsDirectory: URL {
         let dir = home.appendingPathComponent("Library/Application Support/com.storagepal.mac/TokenSessions")
@@ -107,31 +118,90 @@ final class AITokenSwapService: ObservableObject {
     // MARK: - Session Storage
 
     func deleteSession(id: String) {
-        let file = sessionsDirectory.appendingPathComponent("\(id).json")
-        try? fm.removeItem(at: file)
+        for ext in [Self.encryptedExtension, Self.legacyPlaintextExtension] {
+            try? fm.removeItem(at: sessionsDirectory.appendingPathComponent("\(id).\(ext)"))
+        }
         activeSessions.removeAll { $0.id == id }
     }
 
-    private func saveSession(_ session: TokenSwapSession) {
-        let file = sessionsDirectory.appendingPathComponent("\(session.id).json")
-        if let data = try? JSONEncoder().encode(session) {
-            try? data.write(to: file, options: .atomic)
+    private func sessionFiles(withExtension ext: String) -> [URL] {
+        let files = (try? fm.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == ext }
+    }
+
+    /// Returns the session key, creating one only if no encrypted sessions exist yet.
+    private func resolveSessionKey() -> SymmetricKey? {
+        if let sessionKey { return sessionKey }
+        let hasEncryptedSessions = !sessionFiles(withExtension: Self.encryptedExtension).isEmpty
+        switch keyStore.loadOrCreateKey(hasExistingCiphertext: hasEncryptedSessions) {
+        case .success(let key):
+            sessionKey = key
+            return key
+        case .failure(let error):
+            AppErrorLogService.shared.log(
+                category: "AITokenSwap",
+                message: "Token session key unavailable; sessions kept in memory only",
+                details: error.localizedDescription
+            )
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func saveSession(_ session: TokenSwapSession) -> Bool {
+        // Without the key the session lives in memory only: real data is never written in the clear.
+        guard let key = resolveSessionKey(),
+              let json = try? JSONEncoder().encode(session),
+              let sealed = try? AES.GCM.seal(json, using: key).combined else { return false }
+
+        let file = sessionsDirectory.appendingPathComponent("\(session.id).\(Self.encryptedExtension)")
+        do {
+            try sealed.write(to: file, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            return true
+        } catch {
+            return false
         }
     }
 
     private func loadSessions() {
-        guard let files = try? fm.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: nil) else { return }
+        let encryptedFiles = sessionFiles(withExtension: Self.encryptedExtension)
+        let legacyFiles = sessionFiles(withExtension: Self.legacyPlaintextExtension)
+        // Don't touch the Keychain at all until there is something to read.
+        guard !encryptedFiles.isEmpty || !legacyFiles.isEmpty else { return }
+
         var loaded: [TokenSwapSession] = []
         let thirtyDaysAgo = Date().addingTimeInterval(-30 * 86400)
+        let key = resolveSessionKey()
 
-        for file in files where file.pathExtension == "json" {
-            if let data = try? Data(contentsOf: file),
-               let session = try? JSONDecoder().decode(TokenSwapSession.self, from: data) {
+        if let key {
+            for file in encryptedFiles {
+                guard let data = try? Data(contentsOf: file),
+                      let box = try? AES.GCM.SealedBox(combined: data),
+                      let json = try? AES.GCM.open(box, using: key),
+                      let session = try? JSONDecoder().decode(TokenSwapSession.self, from: json) else { continue }
                 if session.createdAt < thirtyDaysAgo {
                     try? fm.removeItem(at: file)
                 } else {
                     loaded.append(session)
                 }
+            }
+        }
+
+        // Sessions saved by earlier versions were plain JSON. Re-save them encrypted, then
+        // remove the plaintext copy (only once the encrypted copy is safely written).
+        for file in legacyFiles {
+            guard let data = try? Data(contentsOf: file),
+                  let session = try? JSONDecoder().decode(TokenSwapSession.self, from: data) else { continue }
+            if session.createdAt < thirtyDaysAgo {
+                try? fm.removeItem(at: file)
+                continue
+            }
+            if !loaded.contains(where: { $0.id == session.id }) {
+                loaded.append(session)
+            }
+            if key != nil, saveSession(session) {
+                try? fm.removeItem(at: file)
             }
         }
 

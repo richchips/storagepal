@@ -61,6 +61,7 @@ Storage Pal/
         │   ├── AIWatermarkSanitizerService.swift # Strips zero-width steganography, variation selectors, homoglyphs, and AI preambles
         │   ├── DocumentRedactionEngine.swift # Domain-specific regex/entity matching and true structural PDF redaction
         │   ├── AITokenSwapService.swift # AI Privacy Proxy: forward pseudonymization and reverse real-data restoration
+        │   ├── KeychainKeyStore.swift # Keychain-held AES keys that are never silently regenerated
         │   ├── AppUpdateService.swift # In-app software update checker, semver comparator, and staging/relaunch engine
         │   ├── ClipboardGuardService.swift # Proactive background clipboard monitor for API keys, passwords, and sensitive PII
         │   ├── SecureShredderService.swift # DoD 3-pass cryptographic random/zero file shredder with hardware flush
@@ -161,12 +162,16 @@ swift build
 ```
 
 ### Packaging a Distribution Build
-Run the packaging script to generate a signed app bundle and ZIP archive:
+Any build given to other people must be Developer ID signed and notarized:
 ```sh
 chmod +x scripts/package-app.sh
+DEVELOPER_ID_APPLICATION="Developer ID Application: Your Name (TEAMID1234)" \
+NOTARY_PROFILE=storagepal-notary \
 ./scripts/package-app.sh
 ```
-*Output Artifact*: `dist/Storage Pal.zip`
+*Output Artifacts*: `dist/Storage Pal.zip` and `dist/Storage Pal.zip.sha256`. Attach **both** to the GitHub release: the in-app updater checks the download against the checksum and refuses any update not signed by the same Developer ID team.
+
+Without `DEVELOPER_ID_APPLICATION` the script makes an ad-hoc signed **local test build** only. Gatekeeper blocks it on other Macs and its in-app updater sends users to the release page instead of installing.
 
 ### SDK Override for Specific Toolchain Environments
 If the host Mac reports mismatched Command Line Tools or Xcode SDKs:
@@ -186,6 +191,10 @@ SDKROOT_OVERRIDE=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk ./scrip
 2. **File System Safety**:
    - Never use direct unrecoverable file deletion (`FileManager.default.removeItem(at:)`) on candidate files. Always use `trashItem`.
    - Before moving files to external volumes during archiving, generate collision-free destination URLs (`uniqueDestination(for:in:)`).
+   - Nothing in Storage Pal empties the Trash or permanently deletes user files. Quick Clean only moves items to Trash.
+   - Heuristic findings (orphaned leftovers, stale build folders) must start unselected (`isSafeByDefault: false`) and explain why they were flagged.
+   - Never widen permissions to make an item trashable. Only clear the user "locked" flag or add owner write on the item itself, and restore it if trashing still fails.
+   - Never generate a replacement encryption key when an existing key can't be read: use `KeychainKeyStore`, which refuses whenever ciphertext already exists.
 
 3. **System Integration & Deeplinks**:
    - Use standard System Settings URL schemes for macOS (e.g., `x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles`, `com.apple.settings.Storage`, `com.apple.systempreferences.AppleIDSettings?iCloud`).

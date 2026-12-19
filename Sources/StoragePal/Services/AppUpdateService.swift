@@ -1,6 +1,46 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
+
+/// Why an update could not be installed. Every failure leaves the current app untouched.
+enum AppUpdateError: LocalizedError {
+    case unsignedBuild
+    case noArchive
+    case http(Int)
+    case checksumMismatch
+    case extractionFailed
+    case noAppInArchive
+    case signatureInvalid
+    case wrongApp
+    case notNewer
+    case launchFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsignedBuild:
+            "This copy of Storage Pal isn't signed with a Developer ID, so it can't verify an update by itself. Download the new version from the release page instead."
+        case .noArchive:
+            "This release has no Storage Pal download attached. Open the release page to get it."
+        case .http(let code):
+            "The download failed (HTTP \(code)). Please try again later."
+        case .checksumMismatch:
+            "The downloaded update didn't match its published checksum, so it was discarded."
+        case .extractionFailed:
+            "The downloaded update couldn't be unpacked, so it was discarded."
+        case .noAppInArchive:
+            "The download didn't contain exactly one Storage Pal app, so it was discarded."
+        case .signatureInvalid:
+            "The update isn't signed by the same developer as this app, so it was discarded."
+        case .wrongApp:
+            "The download isn't Storage Pal, so it was discarded."
+        case .notNewer:
+            "The download isn't newer than the version you have, so nothing was changed."
+        case .launchFailed(let detail):
+            "The installer couldn't start (\(detail)). Your current version is unchanged."
+        }
+    }
+}
 
 @MainActor
 final class AppUpdateService: ObservableObject {
@@ -27,6 +67,7 @@ final class AppUpdateService: ObservableObject {
 
     private let fm = FileManager.default
     private let releaseFeedURL = URL(string: "https://api.github.com/repos/richchips/storagepal/releases/latest")
+    static let releasesPageURL = URL(string: "https://github.com/richchips/storagepal/releases/latest")
 
     init() {
         self.automaticallyCheckForUpdates = UserDefaults.standard.object(forKey: "StoragePalAutoUpdateCheck") as? Bool ?? true
@@ -42,7 +83,7 @@ final class AppUpdateService: ObservableObject {
 
     // MARK: - Version Comparison
 
-    static func isVersion(_ v1: String, greaterThan v2: String) -> Bool {
+    nonisolated static func isVersion(_ v1: String, greaterThan v2: String) -> Bool {
         let clean1 = v1.trimmingCharacters(in: CharacterSet(charactersIn: "vV")).components(separatedBy: ".")
         let clean2 = v2.trimmingCharacters(in: CharacterSet(charactersIn: "vV")).components(separatedBy: ".")
 
@@ -94,24 +135,21 @@ final class AppUpdateService: ObservableObject {
                 let body = json["body"] as? String ?? "Performance improvements, clinical de-identification upgrades, and single-auth batch cleaning."
                 let publishedAt = (json["published_at"] as? String)?.prefix(10) ?? "Recently"
 
-                var downloadURL = "https://github.com/richchips/storagepal/releases/latest"
-                if let assets = json["assets"] as? [[String: Any]] {
-                    for asset in assets {
-                        if let name = asset["name"] as? String, (name.hasSuffix(".zip") || name.contains("Storage")),
-                           let browserURL = asset["browser_download_url"] as? String {
-                            downloadURL = browserURL
-                            break
-                        }
-                    }
+                let assets: [(name: String, url: String)] = (json["assets"] as? [[String: Any]] ?? []).compactMap { asset in
+                    guard let name = asset["name"] as? String,
+                          let url = asset["browser_download_url"] as? String else { return nil }
+                    return (name: name, url: url)
                 }
+                let selection = Self.selectReleaseAssets(assets)
 
                 let releaseInfo = AppReleaseInfo(
                     version: remoteVersion,
                     releaseDate: String(publishedAt),
                     releaseNotes: body,
-                    downloadURL: downloadURL,
+                    downloadURL: selection.archive?.absoluteString ?? "",
                     sha256: nil,
-                    minimumMacOSVersion: "14.0"
+                    minimumMacOSVersion: "14.0",
+                    checksumURL: selection.checksum?.absoluteString
                 )
 
                 if Self.isVersion(remoteVersion, greaterThan: currentVersion) {
@@ -132,119 +170,266 @@ final class AppUpdateService: ObservableObject {
         }
     }
 
-    // MARK: - Fast Download and Staging
+    // MARK: - Release Asset Selection
 
-    func downloadAndInstallUpdate(release: AppReleaseInfo) async throws {
-        status = .downloading(progress: 0.15)
-
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("StoragePalUpdate_\(UUID().uuidString)")
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-
-        let zipURL = tempDir.appendingPathComponent("StoragePal.zip")
-
-        // Prefer remote download from GitHub release asset
-        if let remoteURL = URL(string: release.downloadURL), remoteURL.scheme != nil {
-            status = .downloading(progress: 0.35)
-            let (downloadedURL, response) = try await URLSession.shared.download(from: remoteURL)
-            if let httpResp = response as? HTTPURLResponse, httpResp.statusCode >= 400 {
-                status = .failed("Download failed with HTTP status \(httpResp.statusCode).")
-                return
-            }
-            status = .downloading(progress: 0.70)
-            try? fm.removeItem(at: zipURL)
-            try fm.moveItem(at: downloadedURL, to: zipURL)
-        } else {
-            // Local fallback archive if present
-            let localDistZip = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Storage Pal.zip")
-            if fm.fileExists(atPath: localDistZip.path) {
-                try? fm.copyItem(at: localDistZip, to: zipURL)
-            }
+    /// Picks the app archive (a .zip whose name mentions Storage) and its "<archive>.sha256"
+    /// companion. Only HTTPS links on GitHub's own hosts are accepted.
+    nonisolated static func selectReleaseAssets(_ assets: [(name: String, url: String)]) -> (archive: URL?, checksum: URL?) {
+        guard let archive = assets.first(where: {
+            let name = $0.name.lowercased()
+            return name.hasSuffix(".zip") && name.contains("storage")
+        }), let archiveURL = trustedDownloadURL(archive.url) else {
+            return (nil, nil)
         }
-
-        status = .downloading(progress: 0.85)
-
-        // Unpack archive using ditto
-        let stagedAppDir = tempDir.appendingPathComponent("Extracted")
-        try fm.createDirectory(at: stagedAppDir, withIntermediateDirectories: true)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", zipURL.path, stagedAppDir.path]
-        try process.run()
-        process.waitUntilExit()
-
-        status = .downloading(progress: 0.95)
-
-        // Find .app bundle inside extracted directory
-        let extractedItems = (try? fm.contentsOfDirectory(at: stagedAppDir, includingPropertiesForKeys: nil)) ?? []
-        guard let stagedAppURL = extractedItems.first(where: { $0.pathExtension == "app" }) else {
-            status = .failed("No .app bundle was found in the downloaded archive.")
-            return
-        }
-
-        // Clean extended attributes on the extracted bundle
-        let xattrProcess = Process()
-        xattrProcess.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattrProcess.arguments = ["-cr", stagedAppURL.path]
-        try? xattrProcess.run()
-        xattrProcess.waitUntilExit()
-
-        status = .readyToRelaunch(stagedURL: stagedAppURL)
+        let checksumName = archive.name + ".sha256"
+        let checksumURL = assets.first(where: { $0.name == checksumName }).flatMap { trustedDownloadURL($0.url) }
+        return (archiveURL, checksumURL)
     }
 
-    // MARK: - Reliable PID-Aware Relaunch
+    nonisolated static func trustedDownloadURL(_ string: String) -> URL? {
+        guard let url = URL(string: string), url.scheme == "https", let host = url.host?.lowercased() else { return nil }
+        return (host == "github.com" || host.hasSuffix(".githubusercontent.com")) ? url : nil
+    }
+
+    func openReleasePage() {
+        if let url = Self.releasesPageURL {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Verified Download and Staging
+
+    /// Downloads, verifies and unpacks an update. Nothing is installed here; on any failure
+    /// the download is discarded and the current app is untouched.
+    func downloadAndInstallUpdate(release: AppReleaseInfo) async {
+        do {
+            let stagedApp = try await stageVerifiedUpdate(release: release)
+            status = .readyToRelaunch(stagedURL: stagedApp)
+        } catch {
+            status = .failed(error.localizedDescription)
+        }
+    }
+
+    private func stageVerifiedUpdate(release: AppReleaseInfo) async throws -> URL {
+        // Without a Developer ID signature there is no identity to check an update against,
+        // so refuse before downloading anything.
+        guard let teamID = Self.teamIdentifier(ofBundleAt: Bundle.main.bundleURL) else {
+            throw AppUpdateError.unsignedBuild
+        }
+        guard let archiveURL = Self.trustedDownloadURL(release.downloadURL) else {
+            throw AppUpdateError.noArchive
+        }
+
+        status = .downloading(progress: 0.1)
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("StoragePalUpdate_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let zipURL = stagingDir.appendingPathComponent("StoragePal.zip")
+
+        do {
+            let (downloadedURL, response) = try await URLSession.shared.download(from: archiveURL)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw AppUpdateError.http(http.statusCode)
+            }
+            try fm.moveItem(at: downloadedURL, to: zipURL)
+            status = .downloading(progress: 0.6)
+
+            if let checksumString = release.checksumURL, let checksumURL = Self.trustedDownloadURL(checksumString) {
+                let (data, response) = try await URLSession.shared.data(from: checksumURL)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw AppUpdateError.http(http.statusCode)
+                }
+                guard let expected = Self.parseSHA256(from: String(decoding: data, as: UTF8.self)) else {
+                    throw AppUpdateError.checksumMismatch
+                }
+                let actual = try await Task.detached(priority: .userInitiated) {
+                    try AppUpdateService.sha256Hex(ofFileAt: zipURL)
+                }.value
+                guard actual == expected else { throw AppUpdateError.checksumMismatch }
+            }
+            status = .downloading(progress: 0.75)
+
+            let extractDir = stagingDir.appendingPathComponent("Extracted", isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            let exitCode = try await Self.runTool("/usr/bin/ditto", ["-x", "-k", zipURL.path, extractDir.path])
+            guard exitCode == 0 else { throw AppUpdateError.extractionFailed }
+
+            let apps = ((try? fm.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == "app" }
+            guard apps.count == 1, let stagedApp = apps.first else { throw AppUpdateError.noAppInArchive }
+            status = .downloading(progress: 0.9)
+
+            try Self.verifyStagedApp(
+                at: stagedApp,
+                expectedTeamID: teamID,
+                expectedBundleID: Bundle.main.bundleIdentifier,
+                installedVersion: currentVersion
+            )
+            status = .downloading(progress: 1.0)
+            return stagedApp
+        } catch {
+            try? fm.removeItem(at: stagingDir)
+            throw error
+        }
+    }
+
+    // MARK: - Verification Helpers
+
+    nonisolated static func parseSHA256(from text: String) -> String? {
+        // Accepts a bare hash or `shasum -a 256` output ("<hash>  Storage Pal.zip").
+        guard let token = text.split(whereSeparator: { $0.isWhitespace }).first else { return nil }
+        let hex = token.lowercased()
+        guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return hex
+    }
+
+    nonisolated static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func isValidTeamID(_ teamID: String) -> Bool {
+        teamID.count == 10 && teamID.allSatisfy { ($0.isUppercase || $0.isNumber) && $0.isASCII }
+    }
+
+    /// The Apple Developer Team ID a bundle is signed with, or nil for unsigned/ad-hoc builds.
+    nonisolated static func teamIdentifier(ofBundleAt url: URL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dictionary = (info as NSDictionary?) as? [String: Any],
+              let teamID = dictionary[kSecCodeInfoTeamIdentifier as String] as? String,
+              isValidTeamID(teamID) else { return nil }
+        return teamID
+    }
+
+    /// Checks the staged app is validly signed by the same team, is Storage Pal, and is newer.
+    nonisolated static func verifyStagedApp(
+        at appURL: URL,
+        expectedTeamID: String,
+        expectedBundleID: String?,
+        installedVersion: String
+    ) throws {
+        guard isValidTeamID(expectedTeamID) else { throw AppUpdateError.signatureInvalid }
+
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else { throw AppUpdateError.signatureInvalid }
+
+        var requirement: SecRequirement?
+        let requirementText = "anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
+        guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
+              let teamRequirement = requirement else { throw AppUpdateError.signatureInvalid }
+
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        guard SecStaticCodeCheckValidity(code, flags, teamRequirement) == errSecSuccess else {
+            throw AppUpdateError.signatureInvalid
+        }
+
+        guard let bundle = Bundle(url: appURL),
+              let expectedBundleID,
+              bundle.bundleIdentifier == expectedBundleID else { throw AppUpdateError.wrongApp }
+
+        let stagedVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        guard isVersion(stagedVersion, greaterThan: installedVersion) else { throw AppUpdateError.notNewer }
+    }
+
+    nonisolated private static func runTool(_ path: String, _ arguments: [String]) async throws -> Int32 {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }.value
+    }
+
+    // MARK: - Safe Swap and Relaunch
+
+    /// The installer script. Paths arrive as arguments (never pasted into the script), the
+    /// current app is moved aside rather than deleted, and it is restored if the new copy
+    /// fails to install or verify.
+    nonisolated static let installerScript = """
+    #!/bin/sh
+    # Usage: install-update.sh <pid> <current.app> <staged.app> <staging-dir>
+    PID="$1"; CURRENT="$2"; STAGED="$3"; STAGING="$4"
+    echo "=== Storage Pal updater started $(date) ==="
+
+    case "$CURRENT" in *.app) ;; *) echo "Unexpected app path; nothing changed."; exit 1 ;; esac
+    if [ ! -d "$STAGED" ] || [ ! -d "$CURRENT" ]; then echo "Missing app bundle; nothing changed."; exit 1; fi
+
+    # Wait up to 10 seconds for Storage Pal to quit. If it doesn't, leave everything as it is.
+    WAITED=0
+    while kill -0 "$PID" 2>/dev/null; do
+        sleep 0.1
+        WAITED=$((WAITED + 1))
+        if [ "$WAITED" -ge 100 ]; then echo "App did not quit; update cancelled."; exit 1; fi
+    done
+
+    BACKUP="$(dirname "$CURRENT")/.StoragePal-previous-$$.app"
+    if ! /bin/mv "$CURRENT" "$BACKUP"; then
+        echo "Could not move the current app aside; update cancelled."
+        /usr/bin/open "$CURRENT"
+        exit 1
+    fi
+
+    if /usr/bin/ditto "$STAGED" "$CURRENT" && /usr/bin/codesign --verify --deep --strict "$CURRENT"; then
+        /bin/rm -rf "$BACKUP"
+        echo "Update installed."
+    else
+        echo "Install failed; restoring the previous version."
+        /bin/rm -rf "$CURRENT"
+        /bin/mv "$BACKUP" "$CURRENT"
+    fi
+
+    /usr/bin/open "$CURRENT"
+    /bin/rm -rf "$STAGING"
+    """
 
     func relaunchApp(stagedAppURL: URL) {
         let currentAppURL = Bundle.main.bundleURL
         let pid = ProcessInfo.processInfo.processIdentifier
-        let tempDir = stagedAppURL.deletingLastPathComponent()
 
-        let script = """
-        #!/bin/sh
-        exec > "/tmp/storagepal_updater.log" 2>&1
-        echo "=== Storage Pal Updater Started at $(date) ==="
-        echo "Old PID: \(pid)"
-        echo "Current App: \(currentAppURL.path)"
-        echo "Staged App: \(stagedAppURL.path)"
+        // Staged apps live at <temp>/StoragePalUpdate_<uuid>/Extracted/<name>.app
+        var stagingDir = stagedAppURL.deletingLastPathComponent()
+        if stagingDir.deletingLastPathComponent().lastPathComponent.hasPrefix("StoragePalUpdate_") {
+            stagingDir = stagingDir.deletingLastPathComponent()
+        }
 
-        # Wait for the currently running app PID to cleanly terminate (up to 4s)
-        WAITED=0
-        while kill -0 \(pid) 2>/dev/null; do
-            sleep 0.1
-            WAITED=$((WAITED + 1))
-            if [ $WAITED -ge 40 ]; then
-                echo "Process still running after 4s, sending SIGKILL..."
-                kill -9 \(pid) 2>/dev/null || true
-                break
-            fi
-        done
-        sleep 0.2
+        let scriptURL = fm.temporaryDirectory.appendingPathComponent("StoragePal-install-\(UUID().uuidString).sh")
+        let logURL = fm.temporaryDirectory.appendingPathComponent("StoragePal-updater.log")
 
-        echo "Swapping application bundle..."
-        rm -rf "\(currentAppURL.path)"
-        /usr/bin/ditto "\(stagedAppURL.path)" "\(currentAppURL.path)"
-        /usr/bin/xattr -cr "\(currentAppURL.path)" 2>/dev/null || true
-        /bin/chmod -R 755 "\(currentAppURL.path)" 2>/dev/null || true
+        do {
+            try Self.installerScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            if !fm.fileExists(atPath: logURL.path) {
+                fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            let logHandle = try FileHandle(forWritingTo: logURL)
+            logHandle.seekToEndOfFile()
 
-        echo "Relaunching updated app..."
-        /usr/bin/open "\(currentAppURL.path)"
-        echo "Update complete!"
+            // Detached so it survives this app quitting.
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            task.arguments = ["/bin/sh", scriptURL.path, String(pid), currentAppURL.path, stagedAppURL.path, stagingDir.path]
+            task.standardOutput = logHandle
+            task.standardError = logHandle
+            try task.run()
+        } catch {
+            status = .failed(AppUpdateError.launchFailed(error.localizedDescription).localizedDescription)
+            return
+        }
 
-        # Clean up temporary staging directory
-        rm -rf "\(tempDir.path)"
-        """
-
-        let tempScript = fm.temporaryDirectory.appendingPathComponent("relaunch_\(UUID().uuidString).sh")
-        try? script.write(to: tempScript, atomically: true, encoding: .utf8)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempScript.path)
-
-        // Launch detached process so it survives application termination
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "nohup /bin/sh '\(tempScript.path)' >/tmp/storagepal_updater.log 2>&1 &"]
-        try? task.run()
-
-        // Force immediate exit so the updater script can swap and relaunch
+        // Quit so the installer can swap the bundle and relaunch.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             exit(0)
         }

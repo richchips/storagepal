@@ -39,9 +39,48 @@ find "$APP_DIR" -type f -name "._*" -delete 2>/dev/null || true
 find "$APP_DIR" -exec xattr -c {} + 2>/dev/null || true
 xattr -c "$APP_DIR" 2>/dev/null || true
 xattr -d com.apple.FinderInfo "$APP_DIR" 2>/dev/null || true
-codesign --force --sign - "$APP_DIR"
-codesign -v "$APP_DIR"
+ENTITLEMENTS="$PROJECT_DIR/AppResources/StoragePal.entitlements"
 
-rm -f "$ZIP_PATH"
-COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+# Signing
+#   DEVELOPER_ID_APPLICATION  e.g. "Developer ID Application: Your Name (TEAMID1234)"
+#                             Required for any build you give to other people.
+#   NOTARY_PROFILE            keychain profile saved with:
+#                             xcrun notarytool store-credentials <profile> --apple-id … --team-id …
+# Without DEVELOPER_ID_APPLICATION the app is ad-hoc signed for local testing only:
+# Gatekeeper will block it on other Macs and the in-app updater will refuse to install updates.
+if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
+  codesign --force --timestamp --options runtime \
+    --entitlements "$ENTITLEMENTS" \
+    --sign "$DEVELOPER_ID_APPLICATION" "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+else
+  echo "warning: DEVELOPER_ID_APPLICATION not set; ad-hoc signing a LOCAL TEST build. Do not distribute it." >&2
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP_DIR"
+  codesign -v "$APP_DIR"
+fi
+
+make_zip() {
+  rm -f "$ZIP_PATH"
+  COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+}
+
+make_zip
+
+if [[ -n "${DEVELOPER_ID_APPLICATION:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
+  echo "Submitting for notarization…"
+  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP_DIR"
+  xcrun stapler validate "$APP_DIR"
+  spctl --assess --type execute --verbose "$APP_DIR"
+  # Re-zip so the published archive contains the stapled ticket.
+  make_zip
+elif [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
+  echo "warning: NOTARY_PROFILE not set; this build is signed but NOT notarized." >&2
+fi
+
+# Publish this file next to the zip on the GitHub release ("Storage Pal.zip.sha256").
+# The in-app updater checks the download against it.
+(cd "$DIST_DIR" && shasum -a 256 "Storage Pal.zip" > "Storage Pal.zip.sha256")
+
 echo "Packaged: $ZIP_PATH"
+echo "Checksum: $ZIP_PATH.sha256"

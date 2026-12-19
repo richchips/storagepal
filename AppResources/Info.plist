@@ -28,6 +28,8 @@
     <string>Built for a calmer Mac.</string>
     <key>NSUserNotificationAlertStyle</key>
     <string>alert</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Storage Pal asks Finder to move items you've chosen to the Trash when macOS protects them.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

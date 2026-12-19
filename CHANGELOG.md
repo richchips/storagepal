@@ -4,6 +4,20 @@ All notable changes to **Storage Pal** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
+## [Unreleased]
+
+### Safety
+- **Quick Clean never empties the Trash.** The "macOS Trash Bin" option is gone; every cleaned item goes to Trash and can be put back. Quick Clean no longer asks for administrator rights.
+- **Leftovers and old build folders start unticked** on Today and in the Quick Clean sheet, with a note explaining why each was flagged. Unticking a browser now really skips that browser's cache.
+- **Orphaned-leftover detection is far more conservative.** iPhone backups (`MobileSync`), iCloud/File Provider state, macOS daemon folders, Apple and Microsoft Office shared containers (including Outlook mail) are never flagged. Apps installed in subfolders (Adobe, Setapp, Microsoft) are now recognised, and folders changed in the last 30 days are skipped.
+- **Trashing never widens file permissions.** The old fallback made every file inside a folder world-readable (`chmod 755`) before trashing; it now only clears the "locked" flag or adds owner write on the item itself, and restores it if trashing fails. Administrator moves can no longer overwrite an item already in the Trash and hand moved items back to you.
+
+### Security
+- **Vault keys are never silently replaced.** A Keychain read failure used to create a new key (or an in-memory one), which could make existing vault files unreadable. The vault now stays locked and explains what happened. It also no longer unlocks when macOS can't ask for your password or Touch ID.
+- **AI token-swap sessions are encrypted at rest** (AES-GCM-256, key in the login Keychain). Plaintext sessions from earlier versions are re-saved encrypted and the plaintext copy removed.
+- **In-app updates are verified.** Updates must be signed by the same Developer ID team as the running app and, when a `.sha256` asset is published, match its checksum. Gatekeeper quarantine is no longer stripped. The old app is moved aside, not deleted, and restored automatically if the new copy fails to install. Unsigned builds send users to the release page instead.
+- **Packaging supports Developer ID signing, the hardened runtime and notarization** (`DEVELOPER_ID_APPLICATION`, `NOTARY_PROFILE`) and writes a release checksum. Added `NSAppleEventsUsageDescription` and the Apple Events entitlement for the Finder trash fallback.
+
 ## [0.23.0] - 2026-08-31
 
 ### Added

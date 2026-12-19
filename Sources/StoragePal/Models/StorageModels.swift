@@ -837,6 +837,8 @@ struct AppReleaseInfo: Codable, Identifiable, Equatable, Sendable {
     let downloadURL: String
     let sha256: String?
     let minimumMacOSVersion: String?
+    /// HTTPS link to the "<archive>.sha256" release asset, when one is published.
+    var checksumURL: String? = nil
 }
 
 enum UpdateCheckStatus: Equatable, Sendable {
@@ -1156,13 +1158,13 @@ public enum QuickCleanCategoryKind: String, CaseIterable, Identifiable, Codable,
         case .developerCaches:
             "Safe: Intermediate Xcode DerivedData and Simulator build caches. Source code and projects are untouched."
         case .orphanedResidue:
-            "Safe: Leftover support files and cache ghosts from apps that have already been deleted."
+            "Review: ~/Library folders that no installed app appears to use. Unticked by default; check each before removing."
         case .orphanedInstallers:
             "Safe: Downloaded DMG and PKG installers for applications already installed on your Mac."
         case .staleProjectArtifacts:
-            "Safe: Untouched node_modules and target build directories in projects dormant for >30 days."
+            "Review: node_modules, target, .venv and .build folders untouched for 30+ days. Rebuildable, but unticked by default."
         case .userTrash:
-            "Safe: Files previously moved to the Trash bin awaiting deletion."
+            "Not cleaned by Storage Pal: emptying the Trash is permanent, so that stays your call in Finder."
         }
     }
 

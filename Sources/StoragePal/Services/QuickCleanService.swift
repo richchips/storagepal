@@ -91,7 +91,7 @@ actor QuickCleanService {
                     bytes: candidate.bytes,
                     category: .staleProjectArtifacts,
                     detail: "Untouched dependency / build directory (>30 days)",
-                    isSafeByDefault: true
+                    isSafeByDefault: false
                 )
             )
         }
@@ -122,30 +122,14 @@ actor QuickCleanService {
                     url: residue.url,
                     bytes: residue.bytes,
                     category: .orphanedResidue,
-                    detail: "Ghost \(residue.category) for deleted application",
-                    isSafeByDefault: true
+                    detail: "No installed app appears to use this \(residue.category) folder. Review before removing.",
+                    isSafeByDefault: false
                 )
             )
         }
 
-        // Check user Trash
-        let trashURL = home.appendingPathComponent(".Trash")
-        if fm.fileExists(atPath: trashURL.path) {
-            let (trashBytes, trashCount) = measureDirectory(trashURL)
-            if trashBytes >= 10_000_000 { // >= 10 MB
-                items.append(
-                    QuickCleanItem(
-                        id: "user-trash",
-                        name: "macOS Trash Bin",
-                        url: trashURL,
-                        bytes: trashBytes,
-                        category: .userTrash,
-                        detail: "\(trashCount) items waiting in Trash",
-                        isSafeByDefault: true
-                    )
-                )
-            }
-        }
+        // The user's Trash is deliberately not offered here. Emptying it is permanent,
+        // and Storage Pal never deletes anything permanently on the user's behalf.
 
         return QuickCleanScanResult(createdAt: Date(), items: items)
     }
@@ -160,8 +144,10 @@ actor QuickCleanService {
         // 1. Clean browser caches
         let browserItems = items.filter { $0.category == .browserCaches }
         if !browserItems.isEmpty {
+            // Only clean the browser caches the user actually left ticked.
+            let selectedCachePaths = Set(browserItems.map { $0.url.path })
             let browserGroups = await browserCleaner.scanBrowserCaches()
-            for group in browserGroups {
+            for group in browserGroups where selectedCachePaths.contains(group.cacheURL.path) {
                 let groupReclaimed = await browserCleaner.cleanCache(for: group)
                 if groupReclaimed > 0 {
                     totalReclaimed += groupReclaimed
@@ -198,7 +184,9 @@ actor QuickCleanService {
         if !trashCandidates.isEmpty {
             let batch = trashCandidates.map { (url: $0.url, name: $0.name, bytes: $0.bytes, category: $0.category.rawValue) }
             let summary = await MainActor.run {
-                FileTrashService.shared.trashBatch(items: batch, allowAdminElevation: true)
+                // No administrator escalation from a one-click clean: anything macOS
+                // protects is reported back for the user to handle deliberately.
+                FileTrashService.shared.trashBatch(items: batch, allowAdminElevation: false)
             }
             totalReclaimed += summary.reclaimedBytes
             cleanedCount += summary.successCount
@@ -211,56 +199,11 @@ actor QuickCleanService {
             }
         }
 
-        // 4. Handle Trash if selected
-        if items.contains(where: { $0.category == .userTrash }) {
-            let trashURL = home.appendingPathComponent(".Trash")
-            let (trashBytes, count) = measureDirectory(trashURL)
-            let success = emptyTrashContents(trashURL)
-            if success {
-                totalReclaimed += trashBytes
-                cleanedCount += count
-                categoryBreakdown[.userTrash, default: 0] += trashBytes
-            }
-        }
-
         return QuickCleanSummary(
             reclaimedBytes: totalReclaimed,
             cleanedItemsCount: cleanedCount,
             categoryBreakdown: categoryBreakdown,
             failedCount: failedCount
         )
-    }
-
-    private func measureDirectory(_ url: URL) -> (bytes: Int64, count: Int) {
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey],
-            options: [.skipsHiddenFiles],
-            errorHandler: nil
-        ) else { return (0, 0) }
-
-        var totalBytes: Int64 = 0
-        var totalCount = 0
-
-        while let fileURL = enumerator.nextObject() as? URL {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
-                  values.isRegularFile == true else { continue }
-            totalBytes += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            totalCount += 1
-        }
-        return (totalBytes, totalCount)
-    }
-
-    private func emptyTrashContents(_ trashURL: URL) -> Bool {
-        guard let contents = try? fm.contentsOfDirectory(at: trashURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return false }
-        var allOk = true
-        for item in contents {
-            do {
-                try fm.removeItem(at: item)
-            } catch {
-                allOk = false
-            }
-        }
-        return allOk
     }
 }
