@@ -57,3 +57,13 @@ NOTARY_PROFILE=storagepal-notary \
 ```
 
 *Output Artifacts*: `dist/Storage Pal.zip` and `dist/Storage Pal.zip.sha256`. Upload both to the GitHub release; the in-app updater verifies the checksum and the Developer ID signature before installing.
+
+---
+
+## Licence
+
+Storage Pal is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). That covers personal use and use by charities, schools, public health bodies and government. If you share the code, keep the line in [NOTICE](NOTICE).
+
+**Commercial use needs a paid licence.** To ask about one, [open an issue](https://github.com/richchips/storagepal/issues/new?title=Commercial%20licence%20enquiry). Issues are public, so please leave out anything confidential.
+
+The licence file has the full terms and takes priority over this summary.

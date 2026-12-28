@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Docs
+- Added a licence: free for noncommercial use (PolyForm Noncommercial 1.0.0), paid for commercial use.
+- Links in the project docs now point to files in this repository instead of a folder on one Mac.
+
 ### Safety
 - **Quick Clean never empties the Trash.** The "macOS Trash Bin" option is gone; every cleaned item goes to Trash and can be put back. Quick Clean no longer asks for administrator rights.
 - **Leftovers and old build folders start unticked** on Today and in the Quick Clean sheet, with a note explaining why each was flagged. Unticking a browser now really skips that browser's cache.
@@ -408,7 +412,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   8. **Permission Warning Banner**: Added non-intrusive permission callout banner in `TodayView` when TCC-protected locations are skipped, with a direct link to macOS Privacy & Security settings.
   9. **Automated Unit Test Suite**: Added SPM `StoragePalTests` test suite verifying byte text formatting, health thresholds, potential savings calculations, and dynamic candidate removal.
   10. **Search, Filter & Sort in File Review Sheet**: Search bar, category filter pills (All, Videos, Pictures, Archives, Documents), and sorting controls (Largest, Smallest, Newest, Name A-Z) in `FileReviewView`.
-- **Bug Log & Learnings**: Created [`bug_log.md`](file:///Users/richpomfret/Documents/ChatGPT/Storage%20Pal/bug_log.md) tracking thread safety, live state updates, and menu bar extra popover architecture patterns.
+- **Bug Log & Learnings**: Created [`bug_log.md`](bug_log.md) tracking thread safety, live state updates, and menu bar extra popover architecture patterns.
 
 ---
 
